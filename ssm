@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Connect to configured AWS SSM hosts using the current terminal."""
+
+import argparse
+import configparser
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+
+def config_path():
+    explicit = os.environ.get("SSM_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser()
+    current = Path.cwd()
+    for directory in (current, *current.parents):
+        candidate = directory / "ssm.conf"
+        if candidate.is_file():
+            return candidate
+    user_config = Path.home() / ".ssm" / "ssm.conf"
+    if user_config.is_file():
+        return user_config
+    return Path(__file__).resolve().with_name("ssm.conf")
+
+
+def load_hosts(path):
+    config = configparser.ConfigParser(interpolation=None)
+    with path.open(encoding="utf-8") as source:
+        config.read_file(source)
+    defaults = dict(config["defaults"]) if config.has_section("defaults") else {}
+    if config.defaults():
+        raise ValueError("use [defaults], not [DEFAULT]")
+    unknown = set(defaults) - {"profile", "region"}
+    if unknown:
+        raise ValueError("unknown defaults: " + ", ".join(sorted(unknown)))
+    hosts = {}
+    for name in config.sections():
+        if name == "defaults":
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            raise ValueError("invalid host alias: " + name)
+        values = dict(defaults, **dict(config[name]))
+        unknown = set(values) - {"instance_id", "name", "private_ip", "profile", "region", "vpc_id"}
+        if unknown:
+            raise ValueError(name + ": unknown settings: " + ", ".join(sorted(unknown)))
+        for key in values:
+            if not values[key].strip():
+                raise ValueError(name + ": empty " + key)
+        for key in ("profile", "region"):
+            if not values.get(key, "").strip():
+                raise ValueError(name + ": missing " + key)
+        selectors = set(values) & {"instance_id", "name", "private_ip"}
+        if len(selectors) != 1:
+            raise ValueError(name + ": specify exactly one of instance_id, name, private_ip")
+        if "instance_id" in values and not re.fullmatch(r"(?:i|mi)-[0-9a-f]+", values["instance_id"]):
+            raise ValueError(name + ": invalid instance_id")
+        if "private_ip" in values:
+            try:
+                ipaddress.IPv4Address(values["private_ip"])
+            except ipaddress.AddressValueError:
+                raise ValueError(name + ": invalid private_ip (expected an IPv4 address)")
+        if "vpc_id" in values:
+            if "instance_id" in values:
+                raise ValueError(name + ": vpc_id requires name or private_ip")
+            if not re.fullmatch(r"vpc-[0-9a-f]+", values["vpc_id"]):
+                raise ValueError(name + ": invalid vpc_id")
+        hosts[name] = values
+    return hosts
+
+
+def resolve_instance(host):
+    if "instance_id" in host:
+        return host["instance_id"]
+    selector = "name" if "name" in host else "private_ip"
+    filters = [
+        {"Name": "instance-state-name", "Values": ["running"]},
+        {"Name": "tag:Name" if selector == "name" else "private-ip-address",
+         "Values": [host[selector]]},
+    ]
+    if "vpc_id" in host:
+        filters.append({"Name": "vpc-id", "Values": [host["vpc_id"]]})
+    query = (
+        "Reservations[].Instances[].{InstanceId:InstanceId,"
+        "Name:Tags[?Key=='Name']|[0].Value,PrivateIp:PrivateIpAddress,VpcId:VpcId}"
+    )
+    command = [
+        "aws", "ec2", "describe-instances",
+        "--profile", host["profile"], "--region", host["region"],
+        "--filters", json.dumps(filters), "--query", query,
+        "--output", "json", "--no-cli-pager",
+        "--cli-connect-timeout", "10", "--cli-read-timeout", "30",
+    ]
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+                                check=True, timeout=60,
+                                env=dict(os.environ, AWS_CLI_AUTO_PROMPT="off", AWS_PAGER=""))
+    except subprocess.CalledProcessError:
+        raise ValueError("EC2 lookup failed; check AWS credentials and ec2:DescribeInstances permission")
+    except subprocess.TimeoutExpired:
+        raise ValueError("EC2 lookup timed out after 60 seconds")
+    try:
+        instances = json.loads(result.stdout)
+        if not isinstance(instances, list) or any(not isinstance(row, dict) for row in instances):
+            raise ValueError()
+    except ValueError:
+        raise ValueError("EC2 lookup returned invalid JSON results")
+    field = "Name" if selector == "name" else "PrivateIp"
+    # EC2 filters allow wildcards. Only accept literal configured values here.
+    matches = [row for row in instances if row.get(field) == host[selector]
+               and ("vpc_id" not in host or row.get("VpcId") == host["vpc_id"])]
+    description = "{}={!r} in profile={}, region={}".format(
+        selector, host[selector], host["profile"], host["region"])
+    if not matches:
+        raise ValueError("no running instance matches " + description)
+    if len(matches) > 1:
+        candidates = ", ".join("{} ({}, {})".format(
+            row.get("InstanceId"), row.get("PrivateIp"), row.get("VpcId")) for row in matches)
+        raise ValueError("multiple running instances match " + description + ": " + candidates
+                         + "; specify vpc_id or use a unique Name/private_ip")
+    instance_id = matches[0].get("InstanceId")
+    if not isinstance(instance_id, str) or not re.fullmatch(r"i-[0-9a-f]+", instance_id):
+        raise ValueError("EC2 lookup returned an invalid instance ID")
+    return instance_id
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Connect to an alias from ssm.conf using AWS Session Manager.",
+        epilog="Config: SSM_CONFIG, nearest parent ssm.conf, ~/.ssm/ssm.conf, then ssm.conf beside this script.",
+    )
+    parser.add_argument("host", nargs="?", help="configured host alias")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="list aliases without contacting AWS")
+    mode.add_argument("--dry-run", action="store_true", help="resolve the target and print the session command; name/IP lookup contacts EC2")
+    args = parser.parse_args()
+    if args.list and args.host:
+        parser.error("--list does not accept a host")
+    if not args.list and not args.host:
+        parser.error("specify a host, or use --list")
+    try:
+        path = config_path()
+        hosts = load_hosts(path)
+    except (OSError, ValueError, configparser.Error) as error:
+        print("ssm: " + str(error), file=sys.stderr)
+        return 2
+    if args.list:
+        for name in sorted(hosts):
+            print(name)
+        return 0
+    if args.host not in hosts:
+        print("ssm: unknown host {!r} in {}; use ssm --list".format(args.host, path), file=sys.stderr)
+        return 2
+    host = hosts[args.host]
+    try:
+        instance_id = resolve_instance(host)
+    except FileNotFoundError:
+        print("ssm: aws not found in PATH; install AWS CLI", file=sys.stderr)
+        return 127
+    except (OSError, ValueError) as error:
+        print("ssm: " + str(error), file=sys.stderr)
+        return 2
+    command = [
+        "aws", "ssm", "start-session",
+        "--profile", host["profile"],
+        "--region", host["region"],
+        "--target", instance_id,
+    ]
+    if args.dry_run:
+        print(shlex.join(command))
+        return 0
+    try:
+        # No pipes or intermediary shell: AWS inherits the caller's terminal.
+        os.execvp(command[0], command)
+    except FileNotFoundError:
+        print("ssm: aws not found in PATH; install AWS CLI and Session Manager plugin", file=sys.stderr)
+        return 127
+    except OSError as error:
+        print("ssm: " + str(error), file=sys.stderr)
+        return 126
+
+
+if __name__ == "__main__":
+    sys.exit(main())

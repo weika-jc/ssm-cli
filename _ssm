@@ -1,0 +1,13 @@
+#compdef ssm
+
+local output
+local -a hosts
+
+output=$(command ssm --list 2>/dev/null) || return 1
+[[ -z "$output" ]] || hosts=("${(@f)output}")
+
+_arguments \
+    '--list[List configured aliases without contacting AWS]' \
+    '--dry-run[Print the AWS command without connecting]' \
+    '(-h --help)'{-h,--help}'[Show help]' \
+    '1:SSM host:{_describe "SSM host" hosts}'
