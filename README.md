@@ -1,6 +1,8 @@
-# ssm
+# ssm-cli
 
-Connect to a configured EC2 instance with a normal AWS SSM shell session.
+Use `ssm` to open an AWS Systems Manager shell and `ssm-cp` to copy files
+through that same type of session. Both commands use the same host aliases.
+
 Requires Python 3.8+, AWS CLI, Session Manager plugin, and an authenticated AWS profile.
 No Python packages, SSH server, or SSH tunnel permissions are needed.
 Name/IP selectors additionally require `ec2:DescribeInstances` permission.
@@ -19,7 +21,9 @@ Configuration is selected in this order:
 4. `ssm.conf` beside the script.
 
 The selected file replaces the fallback configuration; files are not merged.
-Copy `ssm.conf` into a repository and commit it to maintain project-specific aliases.
+The included `ssm.conf` contains example values. Replace the example instance ID
+in your own configuration. To use your personal aliases from this checkout,
+set `export SSM_CONFIG="$HOME/.ssm/ssm.conf"` because the checkout has its own config.
 
 ```ini
 [defaults]
@@ -58,12 +62,55 @@ instances sharing the same Name require a more specific selector.
 starts a session, but Name/IP targets still require a read-only EC2 lookup to
 print the current instance ID. Fixed instance IDs need no lookup.
 
-The program uses exec, preserving the terminal, signals, and AWS's exit status.
+`ssm` uses exec, preserving the terminal, signals, and AWS's exit status.
 It never captures or interprets the remote shell's output.
+
+## Copy files
+
+`ssm-cp` launches the adjacent `ssm` executable once per command. It uses a
+local Unix terminal and runs a temporary Python 3 helper on the remote Linux
+host. Only the Python standard library is needed on each end.
+
+```sh
+ssm-cp ./report.csv bf.develop:/tmp/
+ssm-cp bf.develop:/tmp/report.csv ./download.csv
+ssm-cp -R --exclude node_modules --exclude .git ./app bf.develop:/tmp/
+ssm-cp ./a.csv ./b.log bf.develop:/tmp/
+ssm-cp bf.develop:/tmp/a.csv bf.develop:/tmp/b.log ./
+```
+
+Use `alias:/absolute/path` on the remote side. Multiple sources must have
+distinct basenames and share one destination directory that already exists.
+Downloads must all come from one host. Each item is verified and published
+separately. A failure stops the batch and leaves completed items in place.
+
+- `--compress auto` samples regular files and skips ineffective compression.
+  Use `on` to force zlib or `off` to send plain files and uncompressed tar.
+  Directory transfers use tar.gz by default. Upload preparation overlaps
+  connection setup and can prepare the next item during a transfer.
+- `-R` copies directories. Repeat `--exclude NAME` to skip exact basenames
+  at any depth. Only safe relative links to regular files inside the tree
+  are preserved. Special files are rejected.
+- `--force` allows atomic file replacement. Directory copies never merge
+  into or replace an existing target directory.
+- `--progress` and `--no-progress` control progress on stderr.
+  `--timeout SECONDS` sets the response timeout (default 60).
+- The printed SHA256 covers the original file or, for directories, the
+  transferred archive. Session audit logs may capture encoded file contents.
 
 ## Installation
 
-Copy `ssm`, `ssm.conf`, and `_ssm` into `~/scripts/bin/`. Make `ssm` executable.
+Keep both executables in the same directory. From the checkout, run:
+
+```sh
+mkdir -p "$HOME/scripts/bin"
+install -m 755 ssm ssm-cp "$HOME/scripts/bin/"
+install -m 644 _ssm "$HOME/scripts/bin/"
+```
+
+If you need a user config, copy the example to `~/.ssm/ssm.conf` and edit it.
+The install commands above leave your configuration unchanged.
+
 Ensure `~/scripts/bin` is in PATH. Add this before your completion initialization
 (before loading Zinit, Oh My Zsh, or calling compinit):
 
@@ -82,3 +129,14 @@ compdef _ssm ssm
 
 Host completion calls only `ssm --list`; it does not contact AWS. Partial names,
 including dotted aliases such as `bf.develop`, are completed by zsh.
+
+## Offline tests
+
+Run from the checkout on a Unix system with Bash and zsh. The shell checks
+use a fake AWS CLI. Copy tests use a local shell in a pseudo-terminal.
+
+```sh
+python3 work/verify.py
+python3 work/verify_discovery.py
+python3 -m unittest discover -s tests -v
+```

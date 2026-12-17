@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""Copy files or directories (-R) through a sibling ssm session."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+import threading
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import posixpath
+import re
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import uuid
+import zlib
+
+
+COMMON = r'''
+import tarfile,shutil,stat
+
+class SourceError(ValueError):
+    pass
+
+def source_problem(relative):
+    return SourceError("unsupported archive entry: " + ascii(relative)[:180])
+
+
+def link_target(name, linkname, kinds):
+    if not linkname or linkname.startswith("/") or any(ord(c)<32 or ord(c)==127 for c in linkname):
+        raise source_problem(name)
+    stack = name.split("/")[:-1]
+    components = linkname.split("/")
+    for index,part in enumerate(components):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                raise source_problem(name)
+            stack.pop()
+        else:
+            stack.append(part)
+            candidate = "/".join(stack)
+            if kinds.get(candidate) == "link" or (index < len(components)-1 and kinds.get(candidate) != "dir"):
+                raise source_problem(name)
+    target = "/".join(stack)
+    if kinds.get(target) != "file":
+        raise source_problem(name)
+    # Every prefix traversed must be a real directory, including implicit archive directories.
+    parts = target.split("/")
+    for index in range(1,len(parts)):
+        if kinds.get("/".join(parts[:index])) != "dir":
+            raise source_problem(name)
+    return target
+
+
+class CheckedReader:
+    def __init__(self, stream, check):
+        self.stream, self.check = stream, check
+
+    def read(self, length):
+        self.check()
+        return self.stream.read(length)
+
+
+def pack_directory(path, archive, excludes, compression, check):
+    kinds = {}
+    links = []
+    with tarfile.open(fileobj=archive, mode="w" if compression == "off" else "w:gz", dereference=True) as tar:
+        def add(current, relative):
+            check()
+            if os.path.basename(current) in excludes:
+                return
+            if any(ord(c) < 32 or ord(c) == 127 for c in relative):
+                raise source_problem(relative)
+            status = os.lstat(current)
+            if not (stat.S_ISDIR(status.st_mode) or stat.S_ISREG(status.st_mode) or stat.S_ISLNK(status.st_mode)):
+                raise source_problem(relative)
+            info = tarfile.TarInfo(relative)
+            info.mode = 0o700 if stat.S_ISDIR(status.st_mode) or status.st_mode & 0o111 else 0o600
+            if stat.S_ISLNK(status.st_mode):
+                kinds[relative] = "link"
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.readlink(current)
+                links.append((relative,info.linkname))
+                tar.addfile(info)
+            elif stat.S_ISDIR(status.st_mode):
+                kinds[relative] = "dir"
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+                for name in sorted(os.listdir(current)):
+                    add(os.path.join(current, name), relative + "/" + name if relative else name)
+            else:
+                kinds[relative] = "file"
+                info.size = status.st_size
+                with open(current, "rb") as stream:
+                    tar.addfile(info, CheckedReader(stream, check))
+        for name in sorted(os.listdir(path)):
+            add(os.path.join(path, name), name)
+    for name,linkname in links:
+        link_target(name,linkname,kinds)
+
+
+def publish_archive(archive, destination):
+    if os.path.lexists(destination):
+        raise FileExistsError()
+    parent = os.path.dirname(os.path.abspath(destination))
+    stage = tempfile.mkdtemp(prefix=".ssm-cp-stage-", dir=parent)
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            seen = set()
+            kinds = {}
+            links = []
+            for member in tar:
+                name = member.name
+                parts = name.split("/")
+                if (not name or name.startswith("/") or any(p in ("", ".", "..") for p in parts)
+                        or any(ord(c) < 32 or ord(c) == 127 for c in name)
+                        or name in seen or not (member.isdir() or member.isreg() or member.issym())):
+                    raise ValueError("unsafe archive")
+                seen.add(name)
+                for index in range(1,len(parts)):
+                    parent_name = "/".join(parts[:index])
+                    if kinds.get(parent_name) not in (None,"dir"):
+                        raise source_problem(name)
+                    kinds[parent_name] = "dir"
+                if kinds.get(name) == "dir" and not member.isdir():
+                    raise source_problem(name)
+                kinds[name] = "link" if member.issym() else "dir" if member.isdir() else "file"
+                target = os.path.join(stage, *parts)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                if member.issym():
+                    links.append((name,member.linkname))
+                elif member.isdir():
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                    os.chmod(target, 0o700)
+                else:
+                    with tar.extractfile(member) as source, open(target, "xb") as output:
+                        shutil.copyfileobj(source, output, 65536)
+                    os.chmod(target, 0o700 if member.mode & 0o111 else 0o600)
+        for name,linkname in links:
+            target = link_target(name,linkname,kinds)
+            if not stat.S_ISREG(os.lstat(os.path.join(stage,*target.split("/"))).st_mode):
+                raise source_problem(name)
+        for name,linkname in links:
+            os.symlink(linkname,os.path.join(stage,*name.split("/")))
+        # Reserve the name without replacing or merging an existing directory.
+        os.mkdir(destination, 0o700)
+        try:
+            os.rename(stage, destination)
+        except BaseException:
+            os.rmdir(destination)
+            raise
+        stage = None
+    finally:
+        if stage:
+            shutil.rmtree(stage)
+'''
+exec(COMMON)
+
+
+# This exact protocol runs at both ends. Keep it compatible with Python 3.5.
+WIRE = r'''
+import base64, collections, hashlib, json, os, time, zlib
+
+FRAME = 3072
+BLOCK = 16 * 1024
+MAX_WINDOW = 1024 * 1024
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+
+def compressible(stream, size):
+    if size < 512:
+        return False
+    width = 16384
+    offsets = (0,) if size <= 3 * width else (0, (size - width) // 2, size - width)
+    samples = []
+    for offset in offsets:
+        stream.seek(offset)
+        samples.append(stream.read(size if len(offsets) == 1 else width))
+    stream.seek(0)
+    # Require a useful reduction, not just a few bytes of savings.
+    return sum(len(zlib.compress(s, 1)) for s in samples) < sum(map(len, samples)) * 0.9
+
+
+def prepare(path, recursive, excludes, compression, check):
+    """Return an open, rewindable payload and its metadata. Caller closes it."""
+    check()
+    path = os.path.normpath(path)
+    name = os.path.basename(os.path.abspath(path))
+    if not name:
+        raise SourceError("source must have a safe basename")
+    status = os.lstat(path) if recursive else os.stat(path)
+    if stat.S_ISDIR(status.st_mode) and recursive:
+        stream = tempfile.TemporaryFile()
+        try:
+            pack_directory(path, stream, excludes, compression, check)
+            size = stream.tell()
+            stream.seek(0)
+            return stream, dict(name=name, directory=True, size=size, encoding="tar" if compression=="off" else "tar.gz")
+        except BaseException:
+            stream.close()
+            raise
+    if not stat.S_ISREG(status.st_mode):
+        raise SourceError("source requires -R or contains unsupported links or special files")
+    stream = open(path, "rb")
+    try:
+        before = os.fstat(stream.fileno())
+        size = before.st_size
+        raw = dict(name=name, directory=False, size=size, encoding="raw")
+        if compression == "off" or (compression == "auto" and not compressible(stream, size)):
+            return stream, raw
+        packed = tempfile.TemporaryFile()
+        try:
+            compressor = zlib.compressobj(3)
+            digest = hashlib.sha256()
+            remaining = size
+            while remaining:
+                check()
+                data = stream.read(min(131072, remaining))
+                if not data:
+                    raise ProtocolError("source changed during transfer")
+                digest.update(data)
+                packed.write(compressor.compress(data))
+                remaining -= len(data)
+            packed.write(compressor.flush())
+            after = os.fstat(stream.fileno())
+            if after.st_size != size or before.st_mtime_ns != after.st_mtime_ns or stream.read(1):
+                raise ProtocolError("source changed during transfer")
+            length = packed.tell()
+            if compression == "auto" and length >= size * 0.95:
+                packed.close()
+                stream.seek(0)
+                return stream, raw
+            stream.close()
+            packed.seek(0)
+            return packed, dict(name=name, directory=False, size=length, encoding="zlib",
+                                original=size, sha256=digest.hexdigest())
+        except BaseException:
+            packed.close()
+            raise
+    except BaseException:
+        stream.close()
+        raise
+
+
+def validate_info(info, recursive):
+    if (not isinstance(info, dict) or type(info.get("size")) is not int or info["size"] < 0
+            or type(info.get("directory")) is not bool):
+        raise ProtocolError("invalid metadata")
+    name = info.get("name")
+    if (not isinstance(name, str) or name in ("", ".", "..") or "/" in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise ProtocolError("invalid file name")
+    encoding = info.get("encoding")
+    if info["directory"]:
+        if not recursive or encoding not in ("tar", "tar.gz"):
+            raise ProtocolError("invalid archive metadata")
+    elif encoding == "zlib":
+        if (type(info.get("original")) is not int or info["original"] < 0
+                or not isinstance(info.get("sha256"), str) or len(info["sha256"]) != 64):
+            raise ProtocolError("invalid compression metadata")
+    elif encoding != "raw":
+        raise ProtocolError("invalid encoding")
+
+
+class Inflate:
+    """Bound each output allocation and verify the bytes that will be published."""
+    def __init__(self, output, info):
+        self.output = output
+        self.left = info["original"]
+        self.expected = info["sha256"]
+        self.decoder = zlib.decompressobj()
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        while data:
+            chunk = self.decoder.decompress(data, min(65536, self.left + 1))
+            if len(chunk) > self.left or self.decoder.unused_data:
+                raise ProtocolError("invalid compressed data")
+            self.output.write(chunk)
+            self.digest.update(chunk)
+            self.left -= len(chunk)
+            data = self.decoder.unconsumed_tail
+
+    def verify(self):
+        if not self.decoder.eof or self.left or self.digest.hexdigest() != self.expected:
+            raise ProtocolError("checksum mismatch")
+
+
+def receive_item(destination, info, force, send, receive, ready, progress=None):
+    directory = info["directory"]
+    if os.path.lexists(destination):
+        if directory:
+            raise ProtocolError("directory destination already exists; -R never overwrites")
+        if not force:
+            raise ProtocolError("destination exists; use --force")
+        if os.path.isdir(destination) and not os.path.islink(destination):
+            raise ProtocolError("destination is a directory")
+    fd, tmp = tempfile.mkstemp(prefix=".ssm-cp-", dir=os.path.dirname(destination) or ".")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            send(ready)
+            checksum = receive_file(output, info["size"], send, receive, progress, info)
+        if directory:
+            if progress:
+                progress.finish()
+                progress.show("Extracting verified archive...")
+            publish_archive(tmp, destination)
+        elif force:
+            os.replace(tmp, destination)
+            tmp = None
+        else:
+            os.link(tmp, destination)
+        return checksum
+    finally:
+        if tmp:
+            try: os.unlink(tmp)
+            except FileNotFoundError: pass
+
+
+class Window:
+    """Bound the outstanding bytes and adjust at most once per window."""
+    def __init__(self):
+        self.limit = min(4 * BLOCK, MAX_WINDOW)
+        self.pending = collections.deque()
+        self.confirmed = self.sample_after = 0
+
+    def acknowledge(self, receive):
+        expected, started = self.pending.popleft()
+        if receive() != "ACK:" + str(expected):
+            raise ProtocolError("invalid acknowledgement")
+        self.confirmed = expected
+        if expected >= self.sample_after:
+            elapsed = time.monotonic() - started
+            if elapsed < 0.5:
+                self.limit = min(MAX_WINDOW, self.limit * 2)
+            elif elapsed > 1.5:
+                self.limit = max(2 * BLOCK, self.limit // 2)
+            # Ignore samples for blocks already queued under the old limit.
+            self.sample_after = (self.pending[-1][0] if self.pending else expected) + self.limit
+
+
+def send_file(source, size, send, receive, readable, progress=None):
+    digest = hashlib.sha256()
+    window = Window()
+    sent = 0
+    before = os.fstat(source.fileno())
+    while sent < size or window.pending:
+        length = min(BLOCK, size - sent)
+        # Drain replies between blocks even when there is still credit. Otherwise
+        # a small PTY can fill in both directions and deadlock the two writers.
+        if window.pending and (not length or sent + length - window.confirmed > window.limit
+                               or readable()):
+            window.acknowledge(receive)
+            if progress:
+                progress(window.confirmed)
+            continue
+        block = source.read(length)
+        if len(block) != length:
+            raise ProtocolError("source changed during transfer")
+        digest.update(block)
+        sent += length
+        window.pending.append((sent, time.monotonic()))
+        for offset in range(0, length, FRAME):
+            send("DATA:" + base64.b64encode(block[offset:offset + FRAME]).decode("ascii"))
+    after = os.fstat(source.fileno())
+    if (after.st_size != size or before.st_mtime_ns != after.st_mtime_ns
+            or source.read(1)):
+        raise ProtocolError("source changed during transfer")
+    send("END:" + digest.hexdigest())
+    return digest.hexdigest()
+
+
+def receive_file(output, size, send, receive, progress=None, info=None):
+    inflater = Inflate(output, info) if info and info["encoding"] == "zlib" else None
+    if type(size) is not int or size < 0:
+        raise ProtocolError("invalid file size")
+    digest = hashlib.sha256()
+    received = 0
+    while received < size:
+        boundary = min(received + BLOCK, size)
+        while received < boundary:
+            value = receive()
+            if not value.startswith("DATA:") or len(value) > 5 + 4 * (FRAME // 3):
+                raise ProtocolError("invalid data frame")
+            chunk = base64.b64decode(value[5:], validate=True)
+            if len(chunk) != min(FRAME, boundary - received):
+                raise ProtocolError("wrong data frame size")
+            if inflater:
+                inflater.write(chunk)
+            else:
+                output.write(chunk)
+            digest.update(chunk)
+            received += len(chunk)
+        send("ACK:" + str(received))
+        if progress:
+            progress(received)
+    if receive() != "END:" + digest.hexdigest():
+        raise ProtocolError("checksum mismatch")
+    if inflater:
+        inflater.verify()
+    output.flush()
+    os.fsync(output.fileno())
+    return info["sha256"] if inflater else digest.hexdigest()
+'''
+exec(WIRE)
+
+# Helpers deliberately never print exception text or file payload on failure.
+HELPER = r'''
+import sys,tempfile,signal,select
+nonce,mode,path,force,timeout,recursive,excludes,compression,count = CONFIG
+def interrupted(*args):
+    raise InterruptedError()
+for signum in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT,signal.SIGALRM):
+    signal.signal(signum,interrupted)
+signal.alarm(max(1,int(timeout)))
+prefix = "@" + nonce + ":"
+def emit(value):
+    print(prefix + value, flush=True)
+buffer = b""
+def readable():
+    return b"\n" in buffer or select.select([0], [], [], 0)[0]
+
+def line():
+    global buffer
+    signal.alarm(max(1,int(timeout)))
+    while b"\n" not in buffer:
+        data = os.read(0, 8192)
+        if not data or len(buffer) > 8192:
+            raise ValueError()
+        buffer += data
+    raw, buffer = buffer.split(b"\n", 1)
+    value = raw.decode("ascii")
+    if not value or len(value)>8192 or not value.startswith(prefix):
+        raise ValueError()
+    return value[len(prefix):].strip()
+def request():
+    while True:
+        value = line()
+        if value != "WAIT":
+            return json.loads(value)
+
+
+def heartbeat():
+    global last
+    now = time.monotonic()
+    if now - last >= min(5, timeout / 3):
+        signal.alarm(max(1,int(timeout)))
+        emit("WAIT")
+        last = now
+
+
+def transfer():
+    global last
+    for index in range(count):
+        item = request()
+        if mode == "put":
+            validate_info(item, recursive)
+            target = os.path.join(path, item["name"]) if into_dir else path
+            checksum = receive_item(target, item, force, emit, line, "ACCEPT")
+            emit("DONE:" + checksum)
+        else:
+            if not isinstance(item, str) or not item.startswith("/"):
+                raise ValueError()
+            last = time.monotonic()
+            stream, info = prepare(item, recursive, excludes, compression, heartbeat)
+            with stream:
+                emit("META:" + json.dumps(info))
+                if line() != "GO": raise ValueError()
+                send_file(stream, info["size"], emit, line, readable)
+            if line() != "DONE": raise ValueError()
+
+
+try:
+    print("", flush=True)
+    into_dir = mode == "put" and os.path.isdir(path)
+    if mode == "put" and (count > 1 or path.endswith("/")) and not into_dir:
+        raise ProtocolError("destination must be an existing directory")
+    emit("READY")
+    transfer()
+    emit("BYE")
+except BaseException as error:
+    if isinstance(error,SourceError): code="SOURCE:"+json.dumps(str(error)[:220],ensure_ascii=True)
+    elif isinstance(error,ProtocolError): code=str(error)
+    elif isinstance(error,IsADirectoryError): code="directory destination already exists; -R never overwrites"
+    elif isinstance(error,FileExistsError): code="destination exists; use --force"
+    elif isinstance(error,PermissionError): code="remote permission denied"
+    elif isinstance(error,FileNotFoundError): code="remote file or directory missing"
+    elif isinstance(error,InterruptedError): code="remote transfer interrupted or timed out"
+    else: code="remote protocol or checksum validation failed"
+    emit("ERROR:"+code)
+'''
+
+
+
+class TransferError(Exception):
+    """A fixed, user-safe diagnostic authored by this client."""
+
+
+def checked_path(value):
+    if not value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise TransferError("paths must not contain control characters")
+    return value
+
+
+def endpoint(value):
+    checked_path(value)
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*):(/.*)$", value)
+    return (match.group(1), checked_path(match.group(2))) if match else (None, value)
+
+
+class Session:
+    def __init__(self, alias, timeout):
+        self.nonce = uuid.uuid4().hex
+        self.prefix = ("@" + self.nonce + ":").encode()
+        self.timeout = timeout
+        self.buffer = b""
+        self.fd, slave = pty.openpty()
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        # Separate session allows cleanup of sibling plus plugin descendants.
+        self.process = subprocess.Popen([str(Path(__file__).with_name("ssm")), alias], stdin=slave,
+                                        stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        os.set_blocking(self.fd, False)
+
+    def write(self, value):
+        data = value.encode("utf-8")
+        deadline = time.monotonic() + self.timeout
+        while data:
+            if time.monotonic() >= deadline:
+                raise TransferError("session write timed out")
+            _, ready, _ = select.select([], [self.fd], [], min(1, self.timeout))
+            if ready:
+                try:
+                    count = os.write(self.fd, data)
+                    data = data[count:]
+                except BlockingIOError:
+                    pass
+
+    def readable(self):
+        return b"\n" in self.buffer or select.select([self.fd], [], [], 0)[0]
+
+    def receive(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            while b"\n" in self.buffer:
+                raw, self.buffer = self.buffer.split(b"\n", 1)
+                raw = raw.replace(b"\r", b"")
+                if raw.startswith(self.prefix):
+                    result = raw[len(self.prefix):].decode("ascii")
+                    if result.startswith("ERROR:SOURCE:"):
+                        detail = json.loads(result[len("ERROR:SOURCE:"):])
+                        if (not isinstance(detail,str) or len(detail)>220
+                                or not detail.startswith(("unsupported archive entry: ","source must have a safe basename","source requires -R"))):
+                            raise TransferError("unsupported archive source")
+                        raise TransferError("source rejected: " + ascii(detail)[:240])
+                    if result.startswith("ERROR:"):
+                        safe = {"destination must be an existing directory", "destination is a directory", "source changed during transfer", "checksum mismatch", "destination exists; use --force", "remote permission denied", "remote file or directory missing", "remote transfer interrupted or timed out", "remote protocol or checksum validation failed", "directory destination already exists; -R never overwrites", "source contains unsupported links or special files, or has no safe basename"}
+                        raise TransferError(result[6:] if result[6:] in safe else "remote transfer failed")
+                    if result == "WAIT":
+                        deadline = time.monotonic() + self.timeout
+                        continue
+                    return result
+            if len(self.buffer) > 262144:
+                raise TransferError("unexpected session output")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransferError("session response timed out")
+            ready, _, _ = select.select([self.fd], [], [], remaining)
+            if ready:
+                chunk = os.read(self.fd, 65536)
+                if not chunk:
+                    raise TransferError("session closed")
+                self.buffer += chunk
+
+    def send(self, value):
+        self.write(self.prefix.decode() + value + "\n")
+
+    def start(self, mode, path, force, recursive, excludes, compression, count):
+        config = ascii([self.nonce, mode, path, force, self.timeout, recursive, list(excludes), compression, count])
+        source = "CONFIG=" + config + "\n" + COMMON + "\n" + WIRE + "\n" + HELPER
+        # Encode Python source to keep the shell command ASCII and independently quoted.
+        # Wait for a shell with an exact nonce marker; command echo cannot match it.
+        command = "printf '\\n%s%s\\n' '" + self.nonce[:16] + "' '" + self.nonce[16:] + "'\n"
+        deadline = time.monotonic() + self.timeout
+        next_probe = 0
+        found = False
+        while not found:
+            now = time.monotonic()
+            if now >= deadline:
+                raise TransferError("cannot establish session; first run ssm alias to check host and AWS login")
+            if now >= next_probe:
+                self.write(command)
+                next_probe = now + 1
+            ready, _, _ = select.select([self.fd], [], [], min(0.2, deadline-now))
+            if ready:
+                try:
+                    chunk = os.read(self.fd, 65536)
+                except OSError:
+                    raise TransferError("cannot establish session; first run ssm alias to check host and AWS login") from None
+                if not chunk:
+                    raise TransferError("cannot establish session; first run ssm alias to check host and AWS login")
+                self.buffer += chunk
+                while b"\n" in self.buffer:
+                    line, self.buffer = self.buffer.split(b"\n", 1)
+                    if line.replace(b"\r", b"") == self.nonce.encode():
+                        found = True
+                        break
+                if len(self.buffer)>262144:
+                    raise TransferError("unexpected startup output")
+        self.buffer = b""
+        encoded = base64.b64encode(zlib.compress(source.encode())).decode()
+        count = (len(encoded) + 511) // 512
+        marker = "BOOT:" + self.nonce
+        bootstrap = (
+            "import sys,base64,zlib;print(" + repr("\n" + marker) + ",flush=True);"
+            "data=[];"
+            "exec(" + repr("for _ in range(" + str(count) + "):\n line=sys.stdin.readline(514)\n if not line or not line.endswith('\\n') or len(line)>513: raise ValueError()\n data.append(line.strip())") + ");"
+            "exec(zlib.decompress(base64.b64decode(''.join(data),validate=True)))"
+        )
+        self.write("stty -echo -icanon min 1 time 0; exec python3 -c " + shlex.quote(bootstrap) + "\n")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            if time.monotonic() >= deadline:
+                raise TransferError("remote helper unavailable; remote Linux requires python3")
+            ready, _, _ = select.select([self.fd], [], [], 0.2)
+            if ready:
+                chunk = os.read(self.fd, 65536)
+                if not chunk:
+                    raise TransferError("remote helper unavailable; remote Linux requires python3")
+                self.buffer += chunk
+                if len(self.buffer) > 262144:
+                    raise TransferError("unexpected bootstrap output")
+                while b"\n" in self.buffer:
+                    line, self.buffer = self.buffer.split(b"\n", 1)
+                    if line.replace(b"\r", b"") == marker.encode():
+                        break
+                else:
+                    continue
+                self.buffer = b""
+                break
+        for offset in range(0, len(encoded), 512):
+            self.write(encoded[offset:offset + 512] + "\n")
+        ready = self.receive()
+        if ready != "READY":
+            raise TransferError("invalid handshake")
+
+    def close(self, abort=False):
+        try:
+            self.process.wait(timeout=0 if abort else 2)
+            os.close(self.fd)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self.process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait()
+        os.close(self.fd)
+
+
+
+def human_size(value):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return "%.1f %s" % (value, unit)
+        value /= 1024.0
+
+
+class Progress:
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.width = 0
+
+    def show(self, text):
+        if self.enabled:
+            print("\r" + text.ljust(self.width), end="", file=sys.stderr, flush=True)
+            self.width = len(text)
+
+    def start(self, action, size):
+        self.action, self.size = action, size
+        self.started = time.monotonic()
+        self.last = None
+        self(0)
+
+    def __call__(self, done):
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if self.last is not None and now - self.last < 0.15 and done < self.size:
+            return
+        self.last = now
+        speed = done / max(now - self.started, 0.000001)
+        seconds = int((self.size - done) / speed + 0.999) if speed else 0
+        eta = "%02d:%02d" % divmod(seconds, 60) if done or not self.size else "--:--"
+        percent = 100 * done // self.size if self.size else 100
+        self.show("%s %3d%%  %s/%s  %s/s  ETA %s" % (
+            self.action, percent, human_size(done), human_size(self.size), human_size(speed), eta))
+
+    def finish(self):
+        if self.width:
+            print(file=sys.stderr, flush=True)
+            self.width = 0
+
+
+def show_item(progress, index, count, info):
+    if count > 1 or info["encoding"] == "zlib":
+        label = "[%d/%d] %s" % (index + 1, count, info["name"])
+        if info["encoding"] == "zlib":
+            label += "  zlib %s -> %s" % (human_size(info["original"]), human_size(info["size"]))
+        progress.show(label)
+        progress.finish()
+
+
+def copied(progress, name, count, checksum):
+    progress.finish()
+    prefix = "Copied" if count == 1 else "Copied " + name
+    print(prefix + "; SHA256 " + checksum, flush=True)
+
+
+def upload(session, sources, dst, args, progress):
+    # Prepare at most the current file and its successor. One worker overlaps
+    # compression with both the handshake and the preceding transfer.
+    stop = threading.Event()
+    pending = collections.deque()
+    count = len(sources)
+
+    def check():
+        if stop.is_set():
+            raise InterruptedError()
+
+    def submit(index):
+        if index < count:
+            pending.append(pool.submit(prepare, sources[index], args.recursive,
+                                       args.exclude, args.compress, check))
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        submit(0)
+        submit(1)
+        session.start("put", dst, args.force, args.recursive, args.exclude, args.compress, count)
+        for index in range(count):
+            future = pending[0]
+            if not future.done():
+                progress.show("Preparing upload [%d/%d]..." % (index + 1, count))
+            while not future.done():
+                try:
+                    future.result(timeout=min(args.timeout / 3, 2))
+                except FutureTimeout:
+                    if not future.done():
+                        if session.readable():
+                            session.receive()
+                            raise TransferError("unexpected response during preparation")
+                        session.send("WAIT")
+            stream, info = future.result()
+            with stream:
+                validate_info(info, args.recursive)
+                show_item(progress, index, count, info)
+                session.send(json.dumps(info))
+                if session.receive() != "ACCEPT":
+                    raise TransferError("invalid response")
+                progress.start("Uploading", info["size"])
+                digest = send_file(stream, info["size"], session.send, session.receive, session.readable, progress)
+                checksum = info.get("sha256", digest)
+                progress.finish()
+                progress.show("Verifying SHA256 and extracting..." if info["directory"] else "Verifying SHA256...")
+                if session.receive() != "DONE:" + checksum:
+                    raise TransferError("checksum mismatch")
+                copied(progress, info["name"], count, checksum)
+            pending.popleft()
+            submit(index + 2)
+    finally:
+        stop.set()
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True)
+        for future in pending:
+            if not future.cancelled() and future.exception() is None:
+                future.result()[0].close()
+
+
+def download(session, sources, destinations, args, progress):
+    count = len(sources)
+    session.start("get", None, args.force, args.recursive, args.exclude, args.compress, count)
+    for index, (path, destination) in enumerate(zip(sources, destinations)):
+        progress.show("Preparing remote source [%d/%d]..." % (index + 1, count))
+        session.send(json.dumps(path))
+        meta = session.receive()
+        if not meta.startswith("META:"):
+            raise TransferError("invalid metadata")
+        info = json.loads(meta[5:])
+        validate_info(info, args.recursive)
+        if info["name"] != posixpath.basename(posixpath.normpath(path)):
+            raise TransferError("unexpected source name")
+        show_item(progress, index, count, info)
+        progress.start("Downloading", info["size"])
+        checksum = receive_item(destination, info, args.force, session.send, session.receive, "GO", progress)
+        session.send("DONE")
+        copied(progress, info["name"], count, checksum)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Upload:   ssm-cp ./file bf.develop:/tmp/\n"
+            "Directory: ssm-cp -R ./folder bf.develop:/tmp/\n"
+            "Exclude: ssm-cp -R --exclude node_modules ./folder bf.develop:/tmp/\n"
+            "Download: ssm-cp bf.develop:/tmp/file ./\n\n"
+            "Batch: ssm-cp a.csv b.log bf.develop:/tmp/\n"
+            "       ssm-cp bf.develop:/tmp/a.csv bf.develop:/tmp/b.log ./\n"
+            "Use one remote host per command. Multiple sources require an existing directory and distinct names.\n"
+            "One session per command. Stops on first error, keeping completed items.\n"
+            "Use -R for directories. Safe relative file symlinks are preserved. Special files are rejected.\n"
+            "Remote Linux requires python3. No resume. -R never overwrites existing directories, even with --force.\n"
+            "Default: refuse overwrite. New files use mode 0600; single-file executable bits are not preserved; -R uses 0700 for executable files/directories.\n"
+            "Timeout applies per protocol response. SSM audit logs may record file contents as base64."
+        ),
+    )
+    parser.add_argument("-R", action="store_true", dest="recursive", help="copy directories as tar.gz; never overwrite existing directory")
+    parser.add_argument("--exclude", action="append", default=[], metavar="NAME", help="with -R, skip exact basename at every depth (repeatable)")
+    parser.add_argument("--force", action="store_true", help="atomically replace an existing destination")
+    parser.add_argument("--timeout", type=float, default=60, metavar="SECONDS")
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("--progress", dest="progress", action="store_true", help="show progress, speed and ETA on stderr (default on terminals)")
+    display.add_argument("--no-progress", dest="progress", action="store_false", help="hide progress")
+    parser.set_defaults(progress=sys.stderr.isatty())
+    parser.add_argument("--compress", choices=("auto", "on", "off"), default="auto",
+                        help="auto samples regular files and uses tar.gz for directories. off uses raw files and plain tar")
+    parser.add_argument("sources", nargs="+", metavar="source")
+    parser.add_argument("destination")
+    args = parser.parse_args()
+    if not 0 < args.timeout < 86400:
+        parser.error("timeout must be between 0 and 86400 seconds")
+    if args.exclude and not args.recursive:
+        parser.error("--exclude requires -R")
+    for name in args.exclude:
+        checked_path(name)
+        if name in (".","..") or "/" in name:
+            parser.error("--exclude must be a single basename")
+    endpoints = [endpoint(source) for source in args.sources]
+    dst_alias, dst = endpoint(args.destination)
+    aliases = {alias for alias, _ in endpoints}
+    if (dst_alias and aliases != {None}) or (not dst_alias and (None in aliases or len(aliases) != 1)):
+        parser.error("use local sources and one remote destination, or sources on one remote host and a local destination")
+    alias = dst_alias or endpoints[0][0]
+    sources = [os.path.expanduser(path) if dst_alias else path for _, path in endpoints]
+    names = [os.path.basename(os.path.abspath(path)) if dst_alias else posixpath.basename(posixpath.normpath(path))
+             for path in sources]
+    if any(name in ("", ".", "..") for name in names):
+        parser.error("source must have a safe basename")
+    if len(set(names)) != len(names):
+        parser.error("multiple sources must have distinct basenames")
+    if dst_alias:
+        for source in sources:
+            status = os.lstat(source) if args.recursive else os.stat(source)
+            if not stat.S_ISREG(status.st_mode) and not (args.recursive and stat.S_ISDIR(status.st_mode)):
+                raise TransferError("source requires -R or contains unsupported links or special files")
+    else:
+        dst = os.path.expanduser(dst)
+        into_dir = os.path.isdir(dst)
+        if not into_dir and (len(sources) > 1 or dst.endswith("/")):
+            parser.error("destination must be an existing directory")
+        destinations = [os.path.join(dst, name) if into_dir else dst for name in names]
+        for target in destinations:
+            if not args.force and os.path.lexists(target):
+                raise TransferError("destination exists; use --force" if not os.path.isdir(target)
+                                    else "directory destination already exists; -R never overwrites")
+    progress = Progress(args.progress)
+    progress.show("Connecting to " + alias + (" and preparing upload..." if dst_alias else "..."))
+    session = Session(alias, args.timeout)
+    success = False
+    try:
+        if dst_alias:
+            upload(session, sources, dst, args, progress)
+        else:
+            download(session, sources, destinations, args, progress)
+        if session.receive() != "BYE":
+            raise TransferError("invalid session completion")
+        success = True
+    finally:
+        progress.finish()
+        session.close(abort=not success)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("ssm-cp: interrupted", file=sys.stderr)
+        sys.exit(130)
+    except Exception as error:
+        # Never print remote output, command text, payload or exception repr.
+        if isinstance(error, (TransferError, SourceError, ProtocolError)):
+            message = str(error)
+        elif isinstance(error, (ValueError, UnicodeError)):
+            message = "invalid protocol or encoded data"
+        elif isinstance(error, PermissionError):
+            message = "local permission denied"
+        elif isinstance(error, FileNotFoundError):
+            message = "file or directory missing"
+        else:
+            message = "session or file operation failed; first run ssm alias to check connection"
+        print("ssm-cp: " + message, file=sys.stderr)
+        sys.exit(1)
