@@ -47,7 +47,6 @@ with tempfile.TemporaryDirectory(prefix="ssm-verify-") as scratch:
     expected = ["ssm", "start-session", "--profile", "ssm-login", "--region",
                 "us-west-1", "--target", "i-0123456789abcdef0"]
     assert result.returncode == 0 and result.stdout.strip() == "aws " + " ".join(expected), result
-    assert run("missing").returncode == 2
     assert run().returncode == 2
     assert run("--list", "bf.develop").returncode == 2
     assert run("--list", extra={"SSM_CONFIG": str(base / "missing.conf")}).returncode == 2

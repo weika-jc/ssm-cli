@@ -1,16 +1,20 @@
 # ssm-cli
 
 Use `ssm` to open an AWS Systems Manager shell and `ssm-cp` to copy files
-through that same type of session. Both commands use the same host aliases.
+through that same type of session. Both commands accept host aliases and EC2 Name tags.
 
 Requires Python 3.8+, AWS CLI, Session Manager plugin, and an authenticated AWS profile.
 No Python packages, SSH server, or SSH tunnel permissions are needed.
-Name/IP selectors additionally require `ec2:DescribeInstances` permission.
+EC2 Name discovery, Name/IP selectors and `--describe` additionally require
+`ec2:DescribeInstances` permission.
 
 ```sh
 ssm --list
+ssm --describe
 ssm --dry-run bf.develop
 ssm bf.develop
+ssm bingo-prod-mail
+ssm --dry-run bingo-prod-mail
 ```
 
 Configuration is selected in this order:
@@ -29,6 +33,8 @@ set `export SSM_CONFIG="$HOME/.ssm/ssm.conf"` because the checkout has its own c
 [defaults]
 profile = ssm-login
 region = us-west-1
+# Optional additional regions for EC2 Name discovery and --describe:
+regions = us-west-1, us-west-2
 
 [bf.develop]
 instance_id = i-0123456789abcdef0
@@ -58,9 +64,25 @@ Name/IP lookups.
 Name matches are literal and case-sensitive. Rolling deployments with two running
 instances sharing the same Name require a more specific selector.
 
+If a host argument has no configured alias, `ssm` searches for its exact EC2
+Name tag across the distinct profile/region pairs from the defaults and all
+host aliases. The optional comma-separated `regions` setting in `[defaults]`
+adds search regions under the default profile, so direct Name discovery works
+even with no local host aliases. The `region` setting provides the default
+region for configured aliases. An existing alias always takes precedence.
+The search queries up to four scopes concurrently. It starts a session only
+when exactly one instance matches and all scope queries succeed. Use a
+configured alias to disambiguate a Name shared by multiple instances.
+
 `--list` and Tab completion read only local configuration. `--dry-run` never
-starts a session, but Name/IP targets still require a read-only EC2 lookup to
-print the current instance ID. Fixed instance IDs need no lookup.
+starts a session, but direct Name discovery and Name/IP targets require a
+read-only EC2 lookup to print the current instance ID and region.
+Fixed instance IDs need no lookup.
+
+`--describe` queries EC2 for all running instances in each distinct profile and
+region pair used by direct Name discovery, including instances with
+no local alias. It prints the profile, region, Name tag, instance ID, primary
+private IP and VPC ID. EC2 running state alone does not establish SSM connectivity.
 
 `ssm` uses exec, preserving the terminal, signals, and AWS's exit status.
 It never captures or interprets the remote shell's output.
@@ -83,6 +105,7 @@ Use `alias:/absolute/path` on the remote side. Multiple sources must have
 distinct basenames and share one destination directory that already exists.
 Downloads must all come from one host. Each item is verified and published
 separately. A failure stops the batch and leaves completed items in place.
+An EC2 Name such as `bingo-prod-mail:/tmp/report.csv` works with the same discovery logic.
 
 - `--compress auto` samples regular files and skips ineffective compression.
   Use `on` to force zlib or `off` to send plain files and uncompressed tar.
