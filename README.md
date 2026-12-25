@@ -87,6 +87,28 @@ private IP and VPC ID. EC2 running state alone does not establish SSM connectivi
 `ssm` uses exec, preserving the terminal, signals, and AWS's exit status.
 It never captures or interprets the remote shell's output.
 
+## Forward a TCP port
+
+Use `ssm -L LOCAL_PORT:HOST:REMOTE_PORT alias` to reach a service from the
+managed instance. For example, connect your local client to `localhost:15432`
+while the following session is running. The instance connects to `10.0.2.42:5432`.
+
+```sh
+ssm -L 15432:10.0.2.42:5432 bf.develop
+ssm --dry-run -L 15432:db.internal:5432 bf.develop
+ssm -L 8080:80 bf.develop
+```
+
+The target can be an IPv4 address or a hostname resolved by the instance.
+Omit the host to forward to the instance itself, as in the last example.
+Use one `-L` per session, before or after the alias or EC2 Name. Press Ctrl+C
+to stop forwarding.
+
+The session requires permission to use the corresponding AWS session document.
+Forwarding to another host uses `AWS-StartPortForwardingSessionToRemoteHost`
+and requires SSM Agent 3.1.1374.0 or later on the instance. Forwarding to
+the instance uses `AWS-StartPortForwardingSession` and requires 2.3.672.0 or later.
+
 ## Copy files
 
 `ssm-cp` launches the adjacent `ssm` executable once per command. It uses a

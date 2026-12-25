@@ -196,19 +196,47 @@ def resolve_name(name, defaults, hosts):
     return {"profile": profile, "region": region}, instance_id_from_row(instance)
 
 
+def port_forward(value):
+    parts = value.split(":")
+    if len(parts) not in (2, 3):
+        raise argparse.ArgumentTypeError("expected LOCAL_PORT:[HOST:]REMOTE_PORT")
+    local, remote = parts[0], parts[-1]
+    for port in (local, remote):
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise argparse.ArgumentTypeError("ports must be integers from 1 to 65535")
+    parameters = {"localPortNumber": [str(int(local))], "portNumber": [str(int(remote))]}
+    document = "AWS-StartPortForwardingSession"
+    if len(parts) == 3:
+        target = parts[1]
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", target):
+            raise argparse.ArgumentTypeError("expected a remote hostname or IPv4 address")
+        if re.fullmatch(r"[0-9.]+", target):
+            try:
+                ipaddress.IPv4Address(target)
+            except ipaddress.AddressValueError:
+                raise argparse.ArgumentTypeError("invalid remote IPv4 address")
+        parameters["host"] = [target]
+        document += "ToRemoteHost"
+    return ["--document-name", document, "--parameters", json.dumps(parameters)]
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Connect to an alias or EC2 Name using AWS Session Manager.",
         epilog="Config: SSM_CONFIG, nearest parent ssm.conf, ~/.ssm/ssm.conf, then ssm.conf beside this script.",
     )
     parser.add_argument("host", nargs="?", help="configured host alias or exact EC2 Name tag")
+    parser.add_argument("-L", metavar="LOCAL_PORT:[HOST:]REMOTE_PORT", type=port_forward,
+                        action="append", help="forward a local TCP port to the instance or a host reachable from it")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="list aliases without contacting AWS")
     mode.add_argument("--describe", action="store_true", help="list running EC2 instances in configured profiles and regions")
     mode.add_argument("--dry-run", action="store_true", help="resolve the target and print the session command; name/IP lookup contacts EC2")
     args = parser.parse_args()
-    if (args.list or args.describe) and args.host:
-        parser.error("--list and --describe do not accept a host")
+    if (args.list or args.describe) and (args.host or args.L):
+        parser.error("--list and --describe do not accept a host or -L")
+    if args.L and len(args.L) > 1:
+        parser.error("only one -L is supported per session")
     if not (args.list or args.describe or args.host):
         parser.error("specify a host, or use --list or --describe")
     try:
@@ -242,6 +270,8 @@ def main():
         "--region", host["region"],
         "--target", instance_id,
     ]
+    if args.L:
+        command.extend(args.L[0])
     if args.dry_run:
         print(shlex.join(command))
         return 0

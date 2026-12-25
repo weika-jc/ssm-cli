@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import subprocess
 import tempfile
 import time
@@ -47,6 +48,23 @@ with tempfile.TemporaryDirectory(prefix="ssm-verify-") as scratch:
     expected = ["ssm", "start-session", "--profile", "ssm-login", "--region",
                 "us-west-1", "--target", "i-0123456789abcdef0"]
     assert result.returncode == 0 and result.stdout.strip() == "aws " + " ".join(expected), result
+    for spec, target in [("15432:10.0.2.42:5432", "10.0.2.42"),
+                         ("15432:db.internal:5432", "db.internal"),
+                         ("15432:5432", None)]:
+        result = run("--dry-run", "bf.develop", "-L", spec)
+        command = shlex.split(result.stdout)
+        document = "AWS-StartPortForwardingSession"
+        params = {"localPortNumber": ["15432"], "portNumber": ["5432"]}
+        if target:
+            document += "ToRemoteHost"
+            params["host"] = [target]
+        assert result.returncode == 0 and command[:-1] == [
+            "aws", *expected, "--document-name", document, "--parameters"], result
+        assert json.loads(command[-1]) == params, result
+    for spec in ("0:80", "80:65536", "80::80", "80:10.0.0.999:80", "80:a b:80", "80"):
+        assert run("--dry-run", "-L", spec, "bf.develop").returncode == 2, spec
+    assert run("--dry-run", "-L", "80:80", "-L", "81:81", "bf.develop").returncode == 2
+    assert run("--list", "-L", "80:80").returncode == 2
     assert run().returncode == 2
     assert run("--list", "bf.develop").returncode == 2
     assert run("--list", extra={"SSM_CONFIG": str(base / "missing.conf")}).returncode == 2
@@ -88,6 +106,13 @@ with tempfile.TemporaryDirectory(prefix="ssm-verify-") as scratch:
                     "sys.exit(23)\n")
     fake.chmod(0o755)
     test_env = dict(env, PATH=str(fake_bin) + os.pathsep + env["PATH"])
+    result = run("-L", "15432:10.0.2.42:5432", "bf.develop", extra=test_env)
+    assert result.returncode == 23, result
+    command = json.loads(result.stdout)["args"]
+    assert command[:-1] == expected + [
+        "--document-name", "AWS-StartPortForwardingSessionToRemoteHost", "--parameters"]
+    assert json.loads(command[-1]) == {
+        "localPortNumber": ["15432"], "host": ["10.0.2.42"], "portNumber": ["5432"]}
     master, slave = pty.openpty()
     child = subprocess.Popen([str(SCRIPT), "bf.develop"], cwd=base, env=test_env,
                              stdin=slave, stdout=slave, stderr=slave)
